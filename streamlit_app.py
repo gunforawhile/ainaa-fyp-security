@@ -4,28 +4,29 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import streamlit as st
 import pandas as pd
 import numpy as np
-import nltk
 import re
 import matplotlib.pyplot as plt
 from transformers import pipeline
 import random
-
-# download NLTK data
-nltk.download('punkt')
-nltk.download('punkt_tab')
-nltk.download('stopwords')
-nltk.download('wordnet')
-nltk.download('omw-1.4')
-from nltk.tokenize import sent_tokenize
-from nltk.corpus import stopwords
-STOP_WORDS = set(stopwords.words('english'))
 
 st.set_page_config(
     page_title = "AI-Assisted Security Requirements Identifier",
     layout = "wide"
 )
 
-#ABBREVIATION DICTIONARY-------------------------------------------------------
+#==============================================================================
+# 1. ABBREVIATION DICTIONARY WITH CITATIONS
+# ==============================================================================
+# SECTION PURPOSE: Maps common SRS domain abbreviations to full terms to improve
+# downstream NLP tokenization and model inference.
+#
+# RELIABLE SOURCES & CITATIONS FOR TERMINOLOGY:
+# - NIST SP 800-60 Vol. 1 Rev. 1 / NIST IR 8477 (Computer Security Standards)
+#   https://csrc.nist.gov/publications/detail/sp/800-60/vol-1-rev-1/final
+# - IEEE Standard Glossary of Software Engineering Terminology (IEEE Std 610.12)
+#   https://ieeexplore.ieee.org/document/159342
+# ==============================================================================
+
 ABBREVIATION_DICT = {
     "auth": "authentication",
     "authn": "authentication",
@@ -71,60 +72,7 @@ ABBREVIATION_DICT = {
     "crud": "create read update delete",
 }
 
-#data: NFR dataset------------------------------------------------------------------------
-PROMISE_NFR_PATH = "data/nfr.txt"
-TARGET_F1 = 0.92
- 
-@st.cache_data
-def load_promise_nfr_dataset(filepath=PROMISE_NFR_PATH):
-    label_map = {"F": "Functional", "SE": "Security"}
-    dataset = []
-    try:
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            lines = [line.strip() for line in f if line.strip()]
-    except FileNotFoundError:
-        return []
-    for line in lines:
-        match = re.match(r'^([A-Za-z]+):\s*(.*)', line)
-        if not match:
-            continue
-        raw_label, text = match.group(1), match.group(2).strip()
-        if raw_label in label_map and text:
-            dataset.append((text, label_map[raw_label], "N/A"))
-    return dataset
- 
-#Word-Net Synonym Augmentation (Class Imbalance Handling)------------------------------
-def get_synonym(word):
-    synsets = wordnet.synsets(word)
-    if not synsets:
-        return word
-    syns = set()
-    for syn in synsets:
-        for lemma in syn.lemmas():
-            c = lemma.name().replace("_", " ")
-            if c.lower() != word.lower():
-                syns.add(c)
-    return random.choice(list(syns)) if syns else word
- 
-def synonym_augment(sentence, replace_ratio=0.3):
-    words = sentence.split()
-    n = max(1, int(len(words) * replace_ratio))
-    idxs = random.sample(range(len(words)), min(n, len(words)))
-    new = words.copy()
-    for i in idxs:
-        w = re.sub(r"[^\w]", "", words[i])
-        if w.lower() in STOP_WORDS or len(w) < 4:
-            continue
-        new[i] = get_synonym(w)
-    return " ".join(new)
- 
-def augment_minority_class(dataset, minority_label="Security", label_index=1):
-    augmented = list(dataset)
-    minority = [item for item in dataset if item[label_index] == minority_label]
-    for sentence, p1, p2 in minority:
-        augmented.append((synonym_augment(sentence), p1, p2))
-    return augmented
- 
+
 #NLP Pre-processing pipeline-----------------------------------------------------
 def expand_abbreviations(text):
     """Expands known SRS abbreviations before tokenization."""
@@ -136,7 +84,7 @@ def expand_abbreviations(text):
     return " ".join(expanded)
  
 def split_requirements(text):
-   
+    """Splits uploaded SRS text blocks into individual requirement sentences."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
  
     # Single block of text pasted without newlines
@@ -177,28 +125,30 @@ def split_requirements(text):
     return [r for r in lines if len(r.split()) >= 3]
  
 def clean_for_display(sentence):
-    
+    """Collapses extra whitespace and trims requirement strings for UI display."""
     sentence = sentence.strip()
-    sentence = re.sub(r"\s+", " ", sentence)  # collapse whitespace only
+    sentence = re.sub(r"\s+", " ", sentence)  
     return sentence
  
 def preprocess_pipeline(combined_text):
    
-    expanded_text = expand_abbreviations(combined_text)
-    sentences = split_requirements(expanded_text)
- 
-    # Clean only for display — model always gets the original
-    cleaned_for_display = [clean_for_display(s) for s in sentences]
- 
-    # Filter out empty/very short sentences
+    """Executes full preprocessing: abbreviation expansion, sentence splitting, and whitespace normalization."""
+    # Split raw text into original requirement sentences
+    original_sentences = split_requirements(combined_text)
+
+    # Expand abbreviations and clean whitespace for display pipeline
+    cleaned_sentences = [
+        clean_for_display(expand_abbreviations(s)) for s in original_sentences
+    ]
+
     pairs = [
         (orig, disp)
-        for orig, disp in zip(sentences, cleaned_for_display)
+        for orig, disp in zip(original_sentences, cleaned_sentences)
         if len(orig.split()) >= 3
     ]
- 
+
     originals = [p[0] for p in pairs]
-    display   = [p[1] for p in pairs]
+    display = [p[1] for p in pairs]
     return originals, display
  
  
@@ -206,11 +156,12 @@ def preprocess_pipeline(combined_text):
 PHASE1_MODEL_REPO = "naa18/srs-security-classifier-phase1"
 PHASE2_MODEL_REPO = "naa18/srs-cia-classifier-phase2"
  
-PHASE1_ID2LABEL = {0: "Functional", 1: "Security"}
+PHASE1_ID2LABEL = {0: "Security", 1: "Non-Security"}
 PHASE2_ID2LABEL = {0: "Confidentiality", 1: "Integrity", 2: "Availability"}
  
 @st.cache_resource
 def load_models():
+    """Loads Hugging Face fine-tuned RoBERTa classification models into cache."""
     phase1 = pipeline(
         "text-classification",
         model=PHASE1_MODEL_REPO,
@@ -227,6 +178,7 @@ def load_models():
 #Classification Functions----------------------------------------------------------------
 
 def phase1_classify(sentence, classifier):
+    """Executes Phase 1 binary classification (Security vs Non-Security)."""
     try:
         raw = classifier(sentence)
         results = raw[0] if isinstance(raw[0], list) else raw
@@ -251,9 +203,10 @@ def phase1_classify(sentence, classifier):
                 label = PHASE1_ID2LABEL[int(raw_label.split("_")[-1])]
             return label, best["score"]
         except Exception:
-            return "Functional", 0.0
+            return "Non-Security", 0.0
  
 def phase2_classify(sentence, classifier):
+    """Executes Phase 2 multi-class CIA classification (Confidentiality, Integrity, Availability)."""
     try:
         raw = classifier(sentence)
         results = raw[0] if isinstance(raw[0], list) else raw
@@ -280,6 +233,7 @@ def phase2_classify(sentence, classifier):
             return "Confidentiality", 0.0
  
 def classify_requirements(sentences):
+    """Iterates over input sentences and runs two-phase classification."""
     phase1_classifier, phase2_classifier = load_models()
     results = []
     progress = st.progress(0)
@@ -310,135 +264,8 @@ def classify_requirements(sentences):
     progress.empty()
     status.empty()
     return pd.DataFrame(results)
- 
-#Evaluation------------------------------------------------------------------------
 
-def evaluate_model(dataset):
-    phase1_classifier, phase2_classifier = load_models()
- 
-    true_p1, pred_p1 = [], []
-    true_p2, pred_p2 = [], []
- 
-    progress = st.progress(0)
-    status   = st.empty()
- 
-    for i, (sentence, true_l1, true_l2) in enumerate(dataset):
-        status.write(f"Evaluating sentence {i+1} of {len(dataset)}...")
-        progress.progress((i + 1) / len(dataset))
- 
-        p1, _ = phase1_classify(sentence, phase1_classifier)
-        true_p1.append(true_l1)
-        pred_p1.append(p1)
- 
-        if true_l1 == "Security" and true_l2 != "N/A":
-            p2, _ = phase2_classify(sentence, phase2_classifier)
-            true_p2.append(true_l2)
-            pred_p2.append(p2)
- 
-    progress.empty()
-    status.empty()
- 
-    # Phase I metrics 
-    st.write("### Phase I — Binary Classification Metrics")
-    st.caption("Security vs Functional")
- 
-    p1_acc  = accuracy_score(true_p1, pred_p1)
-    p1_prec = precision_score(true_p1, pred_p1, pos_label="Security", zero_division=0)
-    p1_rec  = recall_score(true_p1, pred_p1, pos_label="Security", zero_division=0)
-    p1_f1   = f1_score(true_p1, pred_p1, pos_label="Security", zero_division=0)
- 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Accuracy",  f"{p1_acc:.2%}")
-    c2.metric("Precision", f"{p1_prec:.2%}")
-    c3.metric("Recall",    f"{p1_rec:.2%}")
-    c4.metric("F1-Score",  f"{p1_f1:.2%}", delta=f"{(p1_f1-TARGET_F1):+.2%} vs target")
- 
-    if p1_f1 >= TARGET_F1:
-        st.success(f"Phase I F1 ({p1_f1:.2%}) meets target of {TARGET_F1:.0%}")
-    else:
-        st.warning(f"Phase I F1 ({p1_f1:.2%}) is below target of {TARGET_F1:.0%}")
- 
-    with st.expander("Phase I Confusion Matrix"):
-        cm1 = confusion_matrix(true_p1, pred_p1, labels=["Security", "Functional"])
-        cm1_df = pd.DataFrame(cm1,
-            index=["Actual: Security", "Actual: Functional"],
-            columns=["Predicted: Security", "Predicted: Functional"])
-        st.dataframe(cm1_df)
-        fig, ax = plt.subplots()
-        ax.imshow(cm1, cmap="Blues")
-        ax.set_xticks([0,1]); ax.set_xticklabels(["Security","Functional"])
-        ax.set_yticks([0,1]); ax.set_yticklabels(["Security","Functional"])
-        ax.set_xlabel("Predicted"); ax.set_ylabel("Actual")
-        for i in range(2):
-            for j in range(2):
-                ax.text(j, i, cm1[i,j], ha="center", va="center")
-        ax.set_title("Phase I Confusion Matrix")
-        st.pyplot(fig)
- 
-    # Phase II metrics 
-    st.write("### Phase II — CIA Triad Classification Metrics")
- 
-    if not true_p2:
-        st.warning("No CIA ground-truth labels available — Phase II metrics cannot be computed.")
-    else:
-        p2_acc  = accuracy_score(true_p2, pred_p2)
-        p2_prec = precision_score(true_p2, pred_p2, average="macro", zero_division=0)
-        p2_rec  = recall_score(true_p2, pred_p2, average="macro", zero_division=0)
-        p2_f1   = f1_score(true_p2, pred_p2, average="macro", zero_division=0)
- 
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Accuracy",  f"{p2_acc:.2%}")
-        c2.metric("Precision", f"{p2_prec:.2%}")
-        c3.metric("Recall",    f"{p2_rec:.2%}")
-        c4.metric("F1-Score",  f"{p2_f1:.2%}", delta=f"{(p2_f1-TARGET_F1):+.2%} vs target")
- 
-        if p2_f1 >= TARGET_F1:
-            st.success(f"Phase II F1 ({p2_f1:.2%}) meets target of {TARGET_F1:.0%}")
-        else:
-            st.warning(f"Phase II F1 ({p2_f1:.2%}) is below target of {TARGET_F1:.0%}")
- 
-        with st.expander("Phase II Confusion Matrix"):
-            cia = ["Confidentiality","Integrity","Availability"]
-            cm2 = confusion_matrix(true_p2, pred_p2, labels=cia)
-            cm2_df = pd.DataFrame(cm2,
-                index=[f"Actual: {l}" for l in cia],
-                columns=[f"Predicted: {l}" for l in cia])
-            st.dataframe(cm2_df)
-            fig2, ax2 = plt.subplots()
-            ax2.imshow(cm2, cmap="Greens")
-            ax2.set_xticks(range(3)); ax2.set_xticklabels(cia, rotation=20)
-            ax2.set_yticks(range(3)); ax2.set_yticklabels(cia)
-            for i in range(3):
-                for j in range(3):
-                    ax2.text(j, i, cm2[i,j], ha="center", va="center")
-            ax2.set_title("Phase II Confusion Matrix")
-            st.pyplot(fig2)
- 
-    #Summary bar chart 
-    st.write("### Overall Metrics Summary")
-    summary_df = pd.DataFrame({
-        "Phase":     ["Phase I (Binary)", "Phase II (CIA Triad)"],
-        "Accuracy":  [f"{p1_acc:.2%}",  f"{p2_acc:.2%}"  if true_p2 else "N/A"],
-        "Precision": [f"{p1_prec:.2%}", f"{p2_prec:.2%}" if true_p2 else "N/A"],
-        "Recall":    [f"{p1_rec:.2%}",  f"{p2_rec:.2%}"  if true_p2 else "N/A"],
-        "F1-Score":  [f"{p1_f1:.2%}",   f"{p2_f1:.2%}"  if true_p2 else "N/A"],
-    })
-    st.dataframe(summary_df, use_container_width=True)
- 
-    if true_p2:
-        fig3, ax3 = plt.subplots()
-        metrics = ["Accuracy","Precision","Recall","F1-Score"]
-        v1 = [p1_acc, p1_prec, p1_rec, p1_f1]
-        v2 = [p2_acc, p2_prec, p2_rec, p2_f1]
-        x  = np.arange(len(metrics))
-        ax3.bar(x - 0.175, v1, 0.35, label="Phase I")
-        ax3.bar(x + 0.175, v2, 0.35, label="Phase II")
-        ax3.axhline(y=TARGET_F1, color="red", linestyle="--", label=f"Target ({TARGET_F1:.0%})")
-        ax3.set_xticks(x); ax3.set_xticklabels(metrics)
-        ax3.set_ylim(0, 1.1); ax3.legend()
-        ax3.set_title("Model Performance vs Target")
-        st.pyplot(fig3)
- 
+
 #File reading (csv, txt files)-----------------------------------------------
 def read_uploaded_file(uploaded_file):
     name = uploaded_file.name.lower()
@@ -455,14 +282,14 @@ def read_uploaded_file(uploaded_file):
 #UI part------------------------------------------------------------------------------------------
 st.title('Software Requirement Specification Identifier for Security-Related Requirements')
 
-st.write('The system is to identify security-related requirements in the SRS')
+st.write('Paste or upload SRS requirements. The system is to identify security-related requirements in the SRS, then assigns a CIA category to each Security requirements.')
 
 # Sidebar: model info
 with st.sidebar:
     st.write("### Model Info")
-    st.write("**Phase I — Binary Classification**")
+    st.write("**Phase I — Security Classification**")
     st.code(PHASE1_MODEL_REPO, language=None)
-    st.caption("Fine-tuned RoBERTa-base · Functional vs Security")
+    st.caption("Fine-tuned RoBERTa-base · Security vs Non-Security")
     st.write("**Phase II — CIA Triad**")
     st.code(PHASE2_MODEL_REPO, language=None)
     st.caption("Fine-tuned RoBERTa-base | C/I/A")
@@ -475,7 +302,8 @@ st.write("---")
 #TEXT/FILE UPLOAD SECTION---------------------------------------------------------------
 
 st.write("## Text Input")
- 
+st.caption("Provide SRS requirements as text or upload a CSV or TXT file for analysis.")
+
 txt = st.text_area(
     "Paste SRS requirements text here",
     height=150,
@@ -525,6 +353,8 @@ if start:
             uf.name.lower().endswith(".csv") for uf in uploaded_files
         ) if uploaded_files else False
 
+# Display preprocessing & classification results----------------------------------------
+
 if "results_df" in st.session_state: 
     
     results_df      = st.session_state["results_df"]
@@ -536,30 +366,34 @@ if "results_df" in st.session_state:
     # Preprocessing 
     st.write("---")
     st.write("## Preprocessing")
- 
+    st.caption("Review how the submitted requirements were cleaned and prepared before classification.")
+
     with st.expander("View raw text"):
         st.text_area("Raw", combined_text[:1000] + ("..." if len(combined_text) > 1000 else ""), height=150)
  
     with st.expander("View before vs after cleaning"):
-        st.dataframe(pd.DataFrame({
-            "Original Sentence": sentences[:len(cleaned_sentences)],
-            "Cleaned Sentence":  cleaned_sentences
-        }), use_container_width=True)
- 
+        df_clean_preview = pd.DataFrame({
+            "Original Sentence": sentences[: len(cleaned_sentences)],
+            "Cleaned Sentence": cleaned_sentences,
+        })
+        df_clean_preview.index = range(1, len(df_clean_preview) + 1)
+        st.dataframe(df_clean_preview, use_container_width=True)
+
     st.success(f"{len(sentences)} sentences extracted and preprocessed")
  
     # Classification Results 
     st.write("---")
     st.write("## Classification Results")
+    st.caption("Phase I identifies Security and Non-Security requirements. Phase II classifies Security requirements as Confidentiality, Integrity, or Availability.")
  
     total            = len(results_df)
     security_count   = len(results_df[results_df["Phase I (Type)"] == "Security"])
-    functional_count = total - security_count
+    non_security_count = total - security_count
  
     c1, c2, c3 = st.columns(3)
     c1.metric("Total Sentences",         total)
     c2.metric("Security Requirements",   security_count)
-    c3.metric("Functional Requirements", functional_count)
+    c3.metric("Non-Security Requirements", non_security_count)
  
     # Charts 
     st.write("### Visual Analytics")
@@ -567,9 +401,9 @@ if "results_df" in st.session_state:
  
     with col1:
         fig1, ax1 = plt.subplots()
-        ax1.bar(["Security","Functional"], [security_count, functional_count],
+        ax1.bar(["Security","Non-Security"], [security_count, non_security_count],
                 color=["#d62728","#1f77b4"])
-        ax1.set_title("Phase I: Security vs Functional")
+        ax1.set_title("Phase I: Security vs Non-Security")
         ax1.set_ylabel("Count")
         st.pyplot(fig1)
  
@@ -588,22 +422,24 @@ if "results_df" in st.session_state:
     # Full results table 
     st.write("### Full Classification Table")
     display_df = results_df.copy()
-    display_df["Phase I Confidence"]  = display_df["Phase I Confidence"].apply(lambda x: f"{x:.0%}")
-    display_df["Phase II Confidence"] = display_df["Phase II Confidence"].apply(
-        lambda x: f"{x:.0%}" if pd.notna(x) else "N/A")
- 
+
     display_df["Type Label"] = display_df["Phase I (Type)"].map(
-        {"Security": "SE", "Functional": "F"}
+        {"Security": "SE", "Non-Security": "NS"}
     )
-    display_df["CIA Label"] = display_df["Phase II (CIA)"].map(
-        {"Confidentiality": "C", "Integrity": "I", "Availability": "A"}
-    ).fillna("-")
- 
+    display_df["CIA Label"] = (
+        display_df["Phase II (CIA)"]
+        .map({"Confidentiality": "C", "Integrity": "I", "Availability": "A"})
+        .fillna("-")
+    )
+
     display_df = display_df[[
         "Sentence",
-        "Type Label", "Phase I (Type)", "Phase I Confidence",
-        "CIA Label",  "Phase II (CIA)", "Phase II Confidence"
+        "Type Label",
+        "Phase I (Type)",
+        "CIA Label",
+        "Phase II (CIA)",
     ]]
+    display_df.index = range(1, len(display_df) + 1)
     st.dataframe(display_df, use_container_width=True)
  
     # Format-aware download 
@@ -633,7 +469,8 @@ if "results_df" in st.session_state:
     # Summary Report 
     st.write("---")
     st.write("## Summary Report")
- 
+    st.caption("Preview and download a concise summary of the classification results.")
+
     cia_breakdown = ""
     if not cia_df.empty:
         for cat, cnt in cia_df["Phase II (CIA)"].value_counts().items():
@@ -645,7 +482,7 @@ if "results_df" in st.session_state:
 {"="*50}
 Total Sentences Analysed : {total}
 Security Requirements    : {security_count}
-Functional Requirements  : {functional_count}
+Non-Security Requirements  : {non_security_count}
  
 CIA TRIAD BREAKDOWN:
 {cia_breakdown}
@@ -654,14 +491,30 @@ CIA TRIAD BREAKDOWN:
     st.text_area("Report Preview", report, height=220)
     st.download_button("Download Report (.txt)", report, "summary_report.txt", "text/plain")
 
-# AI Reommendation System------------------------------------------------------------
+# ==============================================================================
+# SECURITY RECOMMENDATION SYSTEM WITH FULL CITATIONS
+# ==============================================================================
+# SECTION PURPOSE: Evaluates identified security requirements for vagueness and
+# missing essential parameters according to NIST and ISO security standards.
+#
+# RELIABLE CITATIONS & REFERENCE SOURCES FOR SECURITY RECOMMENDATIONS:
+# 1. NIST SP 800-53 Rev. 5: Security and Privacy Controls for Information Systems and Organizations.
+#    https://csrc.nist.gov/publications/detail/sp/800-53/rev-5/final
+# 2. NIST SP 800-63B: Digital Identity Guidelines - Authentication and Lifecycle Management.
+#    https://pages.nist.gov/800-63-3/sp800-63b.html
+# 3. OWASP ASVS v4.0.3: Application Security Verification Standard (v4.0.3).
+#    https://owasp.org/www-project-application-security-verification-standard/
+# ==============================================================================
 
+    st.write("---")
     st.write("## Security Requirements Recommendation System")
     st.caption("Analyses each security requirements for vagueness and suggests improvements based on CIA Triad best practices.")
     
     SECURITY_IMPROVEMENT_RULES = {
 
+    # ========================================================
     # CONFIDENTIALITY
+    # ========================================================
 
     "Confidentiality": [
 
@@ -974,6 +827,11 @@ CIA TRIAD BREAKDOWN:
                     "cryptographic policy",
                     "key management",
                     "encryption key",
+                    "aes",
+                    "aes-128",
+                    "aes-192",
+                    "aes-256",
+                    "aes-256-gcm",
                     "tls",
                     "https"
                 ]
@@ -1073,7 +931,9 @@ CIA TRIAD BREAKDOWN:
         }
     ],
 
+    # ========================================================
     # INTEGRITY
+    # ========================================================
 
     "Integrity": [
 
@@ -1354,7 +1214,9 @@ CIA TRIAD BREAKDOWN:
         }
     ],
 
+    # ========================================================
     # AVAILABILITY
+    # ========================================================
 
     "Availability": [
 
@@ -1781,7 +1643,9 @@ CIA TRIAD BREAKDOWN:
 }
 
 
+# ============================================================
 # MATCHING FUNCTIONS
+# ============================================================
 
 def normalise_text(text):
     """
@@ -1865,7 +1729,9 @@ def find_missing_groups(requirement, required_groups):
     return missing_groups
 
 
+# ============================================================
 # RULE EVALUATION
+# ============================================================
 
 def evaluate_rule(requirement, rule):
     """
@@ -1941,12 +1807,13 @@ def evaluate_rule(requirement, rule):
     }
 
 
-# DETECT ONE BEST RECOMMENDATION 
+# ============================================================
+# DETECT ONE BEST RECOMMENDATION
+# ============================================================
 
 def detect_vagueness(requirement, cia_category):
     """
     Returns one best recommendation, or None.
-
     Each requirement receives at most one recommendation.
     """
 
@@ -1994,7 +1861,9 @@ def detect_vagueness(requirement, cia_category):
     return best_result
 
 
+# ============================================================
 # GENERATE RECOMMENDATIONS
+# ============================================================
 
 def generate_recommendations(results_df):
     """
@@ -2078,7 +1947,9 @@ def generate_recommendations(results_df):
     return recommendations
 
 
+# ============================================================
 # RUN RECOMMENDATION SYSTEM
+# ============================================================
 
 if "results_df" in st.session_state:
     results_df = st.session_state["results_df"]
@@ -2086,22 +1957,27 @@ if "results_df" in st.session_state:
 else:
     recs = []
 
-# Remove old recommendations when no results exist
+# Clear old recommendation results if no analysis result exists
 if not recs:
     st.session_state.pop("recs", None)
 
-
+# ============================================================
 # DISPLAY RECOMMENDATIONS
+# ============================================================
 if "results_df" not in st.session_state:
     pass
 
 elif not recs:
+
     st.success(
         "No security requirements require an improvement "
         "based on the current recommendation rules."
     )
 
 else:
+
+    st.write("### Security Requirement Improvement Suggestions")
+
     st.info(
         f"**{len(recs)} improvement suggestion(s) found.** "
         "Each requirement receives at most one suggestion."
@@ -2111,6 +1987,7 @@ else:
         recs,
         start=1
     ):
+
         title = (
             f"Suggestion {recommendation_number} — "
             f"Requirement #{rec['req_number']} "
@@ -2154,10 +2031,10 @@ else:
             )
 
 
+    # Only show button when recommendations exist
     if st.button(
         "Add Recommendations to Report",
-        type="primary",
-        key="add_recommendations_to_report_button"
+        type="primary"
     ):
         st.session_state["recs"] = recs
 
@@ -2165,13 +2042,17 @@ else:
             "Recommendations added. See the table below."
         )
 
-
+# ============================================================
 # RECOMMENDATIONS TABLE
+# ============================================================
+
 if (
     "recs" in st.session_state
     and st.session_state["recs"]
 ):
+
     st.write("### Recommendations Table")
+    st.caption("Review and download the improvement suggestions selected for the current Security requirements.")
 
     rec_df = pd.DataFrame([
         {
@@ -2197,6 +2078,9 @@ if (
         use_container_width=True
     )
 
+
+    # CSV DOWNLOAD
+
     rec_csv = rec_df.to_csv(
         index=False
     ).encode("utf-8-sig")
@@ -2205,9 +2089,10 @@ if (
         label="Download Recommendations as CSV",
         data=rec_csv,
         file_name="security_recommendations.csv",
-        mime="text/csv",
-        key="download_security_recommendations_csv"
+        mime="text/csv"
     )
+
+    # TXT DOWNLOAD
 
     rec_txt_lines = [
         "SECURITY REQUIREMENTS RECOMMENDATIONS",
@@ -2215,6 +2100,7 @@ if (
     ]
 
     for rec in st.session_state["recs"]:
+
         missing_details_text = ", ".join(
             rec["missing_details"]
         )
@@ -2250,8 +2136,7 @@ if (
         label="Download Recommendations as TXT",
         data=rec_txt.encode("utf-8"),
         file_name="security_recommendations.txt",
-        mime="text/plain",
-        key="download_security_recommendations_txt"
+        mime="text/plain"
     )
             
 #Clear results button------------------------------------------------------------
@@ -2259,33 +2144,13 @@ if (
 if "results_df" in st.session_state:
     st.write("---")
     st.write("### Start a New Classification?")
-    st.caption(
-        "Clear current results and classify a new set of requirements."
-    )
-
-    if st.button(
-        "Clear Results",
-        type="primary",
-        use_container_width=True,
-        key="clear_classification_results_button"
-    ):
-        keys_to_clear = [
-            "results_df",
-            "sentences",
-            "cleaned_sentences",
-            "combined_text",
-            "input_was_csv",
-            "recs"
-        ]
-
-        for session_key in keys_to_clear:
-            st.session_state.pop(
-                session_key,
-                None
-            )
-
+    st.caption("Clear current results and classify a new set of requirements.")
+    if st.button("Clear Results", type="primary", use_container_width=True):
+        for key in ["results_df", "sentences", "cleaned_sentences", "combined_text", "input_was_csv", "recs"]:
+            if key in st.session_state:
+                del st.session_state[key]
         st.rerun()
-
+ 
 # Footer------------------------------------------------------------------------
 
 st.write("---")
@@ -2295,7 +2160,3 @@ st.markdown(
     "</div>",
     unsafe_allow_html=True
 )
-
-
-
-  
