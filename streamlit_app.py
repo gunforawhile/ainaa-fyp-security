@@ -568,14 +568,15 @@ CIA TRIAD BREAKDOWN:
             "priority": 10,
 
             "issue": (
-                "does not fully specify how stored passwords are protected"
+                "uses reversible encryption for stored passwords; passwords "
+                "must use a salted one-way password-hashing mechanism instead"            
             ),
 
             "suggestion": (
-                "The system shall store passwords using an "
-                "organisation-approved salted password-hashing mechanism "
-                "and shall not store passwords in plaintext or using "
-                "reversible encryption."
+                "The system shall store passwords using Argon2id or another "
+                "organisation-approved salted password-hashing mechanism and "
+                "shall not store passwords in plaintext or using reversible "
+                "encryption such as AES-256."
             )
         },
 
